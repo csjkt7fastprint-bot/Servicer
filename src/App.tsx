@@ -24,7 +24,10 @@ import {
   connectWorkspaceSession,
   initFirebaseAuth,
   logOut,
+  parseFirebaseAuthError,
+  setWorkshopSessionToken,
   signInWithGoogle,
+  signInWithGoogleRedirect,
 } from './lib/firebase.ts';
 import type { AppUser } from './lib/types.ts';
 import { AdminSettingsView } from './components/AdminSettingsView.tsx';
@@ -94,6 +97,8 @@ export default function App() {
   const [needsAuth, setNeedsAuth] = useState(false);
   const [isSigningIn, setIsSigningIn] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [authErrorCode, setAuthErrorCode] = useState<string | null>(null);
+  const [unauthorizedDomain, setUnauthorizedDomain] = useState<string | null>(null);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [dbUser, setDbUser] = useState<AppUser | null>(null);
   const [workspaceToken, setWorkspaceToken] = useState<string | null>(null);
@@ -142,6 +147,8 @@ export default function App() {
         setFirebaseUser(user);
         setWorkspaceToken(wsToken);
         setNeedsAuth(false);
+        setAuthErrorCode(null);
+        setUnauthorizedDomain(null);
         await fetchProfile();
         setIsCheckingAuth(false);
       },
@@ -151,6 +158,11 @@ export default function App() {
         setWorkspaceToken(null);
         setNeedsAuth(true);
         setIsCheckingAuth(false);
+      },
+      (parsed) => {
+        setAuthNotice(parsed.message);
+        setAuthErrorCode(parsed.code);
+        setUnauthorizedDomain(parsed.unauthorizedDomain);
       },
     );
     return () => unsubscribe();
@@ -169,6 +181,8 @@ export default function App() {
   const handleSignIn = async () => {
     setIsSigningIn(true);
     setAuthNotice(null);
+    setAuthErrorCode(null);
+    setUnauthorizedDomain(null);
     try {
       const { user, workspaceToken: wsToken } = await signInWithGoogle();
       setFirebaseUser(user);
@@ -176,18 +190,47 @@ export default function App() {
       setNeedsAuth(false);
       await fetchProfile();
     } catch (err) {
-      setAuthNotice(
-        err instanceof Error
-          ? err.message
-          : 'Login Google dibatalkan atau gagal. Silakan coba lagi.',
-      );
+      const parsed = parseFirebaseAuthError(err);
+      setAuthNotice(parsed.message);
+      setAuthErrorCode(parsed.code);
+      setUnauthorizedDomain(parsed.unauthorizedDomain);
     } finally {
       setIsSigningIn(false);
     }
   };
 
+  const handleSignInRedirect = async () => {
+    setIsSigningIn(true);
+    setAuthNotice(null);
+    setAuthErrorCode(null);
+    setUnauthorizedDomain(null);
+    try {
+      await signInWithGoogleRedirect();
+    } catch (err) {
+      const parsed = parseFirebaseAuthError(err);
+      setAuthNotice(parsed.message);
+      setAuthErrorCode(parsed.code);
+      setUnauthorizedDomain(parsed.unauthorizedDomain);
+      setIsSigningIn(false);
+    }
+  };
+
+  const handleWorkshopAuthenticated = (token: string, user: AppUser) => {
+    setWorkshopSessionToken(token);
+    setDbUser(user);
+    setFirebaseUser(null);
+    setNeedsAuth(false);
+    setAuthNotice(null);
+    setAuthErrorCode(null);
+    setUnauthorizedDomain(null);
+  };
+
   const handleSignOut = async () => {
     await logOut();
+    setDbUser(null);
+    setFirebaseUser(null);
+    setWorkspaceToken(null);
+    setNeedsAuth(true);
     setSelectedServiceId(null);
     setActiveTab('dashboard');
   };
@@ -230,12 +273,16 @@ export default function App() {
     );
   }
 
-  if (needsAuth || !firebaseUser) {
+  if (needsAuth || (!firebaseUser && !dbUser)) {
     return (
       <SignedOutScreen
         onSignIn={() => void handleSignIn()}
+        onSignInRedirect={() => void handleSignInRedirect()}
+        onWorkshopAuthenticated={handleWorkshopAuthenticated}
         isSigningIn={isSigningIn}
         notice={authNotice}
+        errorCode={authErrorCode}
+        unauthorizedDomain={unauthorizedDomain}
       />
     );
   }
@@ -344,11 +391,11 @@ export default function App() {
           <div className="p-4 border-t border-slate-800 space-y-3">
             <div className="flex items-center gap-2.5">
               <div className="w-8 h-8 rounded-lg bg-slate-800 text-blue-400 flex items-center justify-center font-display text-xs font-bold shrink-0">
-                {(dbUser?.name || firebaseUser.displayName || 'T').charAt(0).toUpperCase()}
+                {(dbUser?.name || firebaseUser?.displayName || 'T').charAt(0).toUpperCase()}
               </div>
               <div className="min-w-0 flex-1">
                 <p className="text-xs font-semibold text-white truncate">
-                  {dbUser?.name || firebaseUser.displayName || 'Teknisi'}
+                  {dbUser?.name || firebaseUser?.displayName || 'Teknisi'}
                 </p>
                 <p className="text-[11px] text-slate-400 truncate">
                   {dbUser?.role || 'Teknisi'}
@@ -534,7 +581,7 @@ export default function App() {
             <div className="p-4 border-t border-slate-800 space-y-3">
               <div className="text-xs">
                 <p className="font-semibold text-white truncate">
-                  {dbUser?.name || firebaseUser.displayName}
+                  {dbUser?.name || firebaseUser?.displayName || 'Teknisi'}
                 </p>
                 <p className="text-slate-400">{dbUser?.role || 'Teknisi'}</p>
               </div>

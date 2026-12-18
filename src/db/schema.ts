@@ -17,9 +17,24 @@ export const users = pgTable('users', {
   name: text('name').notNull(),
   role: text('role').notNull().default('Teknisi'), // 'Admin' | 'Teknisi'
   phone: text('phone'),
+  passwordHash: text('password_hash'),
   isActive: boolean('is_active').notNull().default(true),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
+
+export const userSessions = pgTable(
+  'user_sessions',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    tokenHash: text('token_hash').notNull().unique(),
+    expiresAt: timestamp('expires_at').notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [index('idx_user_sessions_user').on(table.userId)],
+);
 
 export const customers = pgTable(
   'customers',

@@ -1,6 +1,6 @@
-import { randomBytes } from 'crypto';
+import { randomBytes, randomUUID } from 'crypto';
 import { Router } from 'express';
-import { and, count, desc, eq, gte, ilike, inArray, lte, or, sql } from 'drizzle-orm';
+import { and, count, desc, eq, gte, ilike, inArray, isNotNull, lte, or, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   customers,
@@ -14,9 +14,23 @@ import {
   spareparts,
   sparepartStockAudits,
   users,
+  userSessions,
 } from '../db/schema.ts';
 import { requireAdmin, requireAuth, type AuthRequest } from '../middleware/auth.ts';
-import { analyzeServicePhoto, assistTechnicalDiagnosis } from '../lib/gemini-server.ts';
+import {
+  analyzeServicePhoto,
+  assistTechnicalDiagnosis,
+  translateWithGeminiHttp,
+} from '../lib/gemini-server.ts';
+import { resolvedFirebaseProjectId } from '../lib/firebase-admin.ts';
+import {
+  generateWorkshopSessionToken,
+  hasConfiguredAdminPasscode,
+  hashWorkshopPassword,
+  hashWorkshopSessionToken,
+  verifyConfiguredAdminPasscode,
+  verifyWorkshopPassword,
+} from '../lib/workshop-auth.ts';
 import {
   CUSTOMER_FEEDBACK_OPTIONS,
   DEVICE_TYPES,
@@ -27,6 +41,7 @@ import {
 
 export const apiRouter = Router();
 export const publicFeedbackRouter = Router();
+export const publicAuthRouter = Router();
 
 // Apply Firebase Auth to all API routes
 apiRouter.use(requireAuth);
@@ -68,6 +83,7 @@ apiRouter.get('/users', async (_req: AuthRequest, res) => {
         role: users.role,
         phone: users.phone,
         isActive: users.isActive,
+        hasPassword: sql<boolean>`${users.passwordHash} IS NOT NULL`,
         createdAt: users.createdAt,
       })
       .from(users)
@@ -79,6 +95,76 @@ apiRouter.get('/users', async (_req: AuthRequest, res) => {
   }
 });
 
+apiRouter.post('/users', requireAdmin, async (req: AuthRequest, res) => {
+  try {
+    const { email, name, role, phone, password } = req.body as {
+      email?: string;
+      name?: string;
+      role?: string;
+      phone?: string;
+      password?: string;
+    };
+
+    const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    const cleanName = typeof name === 'string' ? name.trim() : '';
+    const cleanRole = role === 'Admin' ? 'Admin' : 'Teknisi';
+    const cleanPassword = typeof password === 'string' ? password : '';
+
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      res.status(400).json({ error: 'Format email pengguna tidak valid.' });
+      return;
+    }
+    if (!cleanName) {
+      res.status(400).json({ error: 'Nama pengguna wajib diisi.' });
+      return;
+    }
+    if (cleanPassword.length < 8) {
+      res.status(400).json({ error: 'Password minimal 8 karakter.' });
+      return;
+    }
+
+    const existing = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(sql`lower(${users.email}) = lower(${cleanEmail})`)
+      .limit(1);
+
+    if (existing.length > 0) {
+      res.status(409).json({ error: 'Email tersebut sudah terdaftar di workshop.' });
+      return;
+    }
+
+    const inserted = await db
+      .insert(users)
+      .values({
+        uid: `workshop:${randomUUID()}`,
+        email: cleanEmail,
+        name: cleanName,
+        role: cleanRole,
+        phone: typeof phone === 'string' ? phone.trim() || null : null,
+        passwordHash: hashWorkshopPassword(cleanPassword),
+        isActive: true,
+      })
+      .returning({
+        id: users.id,
+        uid: users.uid,
+        email: users.email,
+        name: users.name,
+        role: users.role,
+        phone: users.phone,
+        isActive: users.isActive,
+        createdAt: users.createdAt,
+      });
+
+    res.status(201).json({
+      user: { ...inserted[0], hasPassword: true },
+    });
+  } catch (error) {
+    console.error('Failed to create staff user:', error);
+    res.status(500).json({ error: 'Gagal menambahkan akun workshop.' });
+  }
+});
+
 apiRouter.patch('/users/:id', requireAdmin, async (req: AuthRequest, res) => {
   try {
     const userId = Number(req.params.id);
@@ -87,15 +173,21 @@ apiRouter.patch('/users/:id', requireAdmin, async (req: AuthRequest, res) => {
       return;
     }
 
-    const { role, name, phone, isActive } = req.body as {
+    const { role, name, phone, isActive, password } = req.body as {
       role?: string;
       name?: string;
       phone?: string;
       isActive?: boolean;
+      password?: string;
     };
 
     if (role !== undefined && role !== 'Admin' && role !== 'Teknisi') {
       res.status(400).json({ error: 'Role harus Admin atau Teknisi.' });
+      return;
+    }
+
+    if (typeof password === 'string' && password.length > 0 && password.length < 8) {
+      res.status(400).json({ error: 'Password baru minimal 8 karakter.' });
       return;
     }
 
@@ -109,12 +201,24 @@ apiRouter.patch('/users/:id', requireAdmin, async (req: AuthRequest, res) => {
     if (typeof name === 'string' && name.trim()) updates.name = name.trim();
     if (typeof phone === 'string') updates.phone = phone.trim() || null;
     if (typeof isActive === 'boolean') updates.isActive = isActive;
+    if (typeof password === 'string' && password.length >= 8) {
+      updates.passwordHash = hashWorkshopPassword(password);
+    }
 
     const updated = await db
       .update(users)
       .set(updates)
       .where(eq(users.id, userId))
-      .returning();
+      .returning({
+        id: users.id,
+        uid: users.uid,
+        email: users.email,
+        name: users.name,
+        role: users.role,
+        phone: users.phone,
+        isActive: users.isActive,
+        createdAt: users.createdAt,
+      });
 
     if (updated.length === 0) {
       res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
@@ -2537,5 +2641,322 @@ publicFeedbackRouter.post('/feedback/:token', async (req, res) => {
   } catch (error) {
     console.error('Public feedback submit failed:', error);
     res.status(500).json({ error: 'Gagal mengirim respon kepuasan Anda.' });
+  }
+});
+
+// HTTP Translation Fallback (works on Vercel Serverless Functions without WebSockets)
+apiRouter.post('/translate', async (req: AuthRequest, res) => {
+  try {
+    const { targetLanguageCode, text, audioBase64, audioMimeType } = req.body as {
+      targetLanguageCode?: string;
+      text?: string;
+      audioBase64?: string;
+      audioMimeType?: string;
+    };
+
+    if (!targetLanguageCode || !targetLanguageCode.trim()) {
+      res.status(400).json({ error: 'Bahasa target terjemahan harus dipilih.' });
+      return;
+    }
+
+    const cleanText = typeof text === 'string' ? text.trim() : '';
+    const cleanAudio = typeof audioBase64 === 'string' ? audioBase64.trim() : '';
+    if (!cleanText && !cleanAudio) {
+      res.status(400).json({ error: 'Masukkan teks atau rekam suara terlebih dahulu.' });
+      return;
+    }
+
+    if (!process.env['GEMINI_API_KEY']) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY belum dikonfigurasi di environment server.',
+      });
+      return;
+    }
+
+    const result = await translateWithGeminiHttp({
+      targetLanguageCode: targetLanguageCode.trim(),
+      text: cleanText || undefined,
+      audioBase64: cleanAudio || undefined,
+      audioMimeType: typeof audioMimeType === 'string' ? audioMimeType : undefined,
+    });
+
+    res.json(result);
+  } catch (error) {
+    console.error('HTTP translation failed:', error);
+    res.status(500).json({
+      error:
+        error instanceof Error
+          ? error.message
+          : 'Gagal menerjemahkan pesan atau rekaman suara.',
+    });
+  }
+});
+
+// Admin Deployment & Database Connectivity Check (boolean status only, zero secrets exposed)
+apiRouter.get('/admin/deploy-info', requireAdmin, async (_req: AuthRequest, res) => {
+  let dbConnected = false;
+  try {
+    await db.execute(sql`SELECT 1`);
+    dbConnected = true;
+  } catch {
+    dbConnected = false;
+  }
+
+  res.json({
+    runtime: process.env['VERCEL'] ? 'vercel-serverless' : 'node-server',
+    websocketSupported: !process.env['VERCEL'],
+    dbConnected,
+    hasDatabaseUrl: Boolean(process.env['DATABASE_URL']?.trim()),
+    hasSqlHost: Boolean(process.env['SQL_HOST']?.trim()),
+    sqlSslEnabled:
+      process.env['SQL_SSL']?.trim().toLowerCase() === 'true' ||
+      process.env['SQL_SSL']?.trim().toLowerCase() === 'require' ||
+      Boolean(process.env['DATABASE_URL'] && /sslmode=require/i.test(process.env['DATABASE_URL'])),
+    hasGeminiKey: Boolean(process.env['GEMINI_API_KEY']?.trim()),
+    firebaseProjectId: resolvedFirebaseProjectId,
+  });
+});
+
+// ============================================================
+// PUBLIC WORKSHOP AUTH ROUTES (Domain-Independent Login)
+// ============================================================
+publicAuthRouter.get('/status', async (_req, res) => {
+  try {
+    const claimedAdmins = await db
+      .select({ total: count() })
+      .from(users)
+      .where(and(eq(users.role, 'Admin'), isNotNull(users.passwordHash)));
+
+    res.json({
+      hasClaimedPasswordAdmin: Number(claimedAdmins[0]?.total ?? 0) > 0,
+      hasEnvPasscode: hasConfiguredAdminPasscode(),
+    });
+  } catch (error) {
+    console.error('Failed to load workshop auth status:', error);
+    res.status(500).json({ error: 'Gagal memeriksa status login workshop.' });
+  }
+});
+
+publicAuthRouter.post('/claim-admin', async (req, res) => {
+  try {
+    if (hasConfiguredAdminPasscode()) {
+      res.status(403).json({
+        error: 'Passcode Admin server sudah dikonfigurasi. Gunakan tab Masuk Workshop.',
+      });
+      return;
+    }
+
+    const { email, name, password } = req.body as {
+      email?: string;
+      name?: string;
+      password?: string;
+    };
+
+    const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    const cleanName = typeof name === 'string' ? name.trim() : '';
+    const cleanPassword = typeof password === 'string' ? password : '';
+
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      res.status(400).json({ error: 'Format email Admin tidak valid.' });
+      return;
+    }
+    if (!cleanName) {
+      res.status(400).json({ error: 'Nama Admin wajib diisi.' });
+      return;
+    }
+    if (cleanPassword.length < 8 || cleanPassword.length > 128) {
+      res.status(400).json({ error: 'Password Admin harus 8–128 karakter.' });
+      return;
+    }
+
+    const result = await db.transaction(async (tx) => {
+      const claimedAdmins = await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(and(eq(users.role, 'Admin'), isNotNull(users.passwordHash)))
+        .limit(1);
+
+      if (claimedAdmins.length > 0) {
+        return { locked: true as const };
+      }
+
+      const passwordHash = hashWorkshopPassword(cleanPassword);
+      const existingByEmail = await tx
+        .select()
+        .from(users)
+        .where(sql`lower(${users.email}) = lower(${cleanEmail})`)
+        .limit(1);
+
+      let adminRow: typeof users.$inferSelect;
+      if (existingByEmail.length > 0) {
+        const updated = await tx
+          .update(users)
+          .set({
+            name: cleanName || existingByEmail[0].name,
+            role: 'Admin',
+            passwordHash,
+            isActive: true,
+          })
+          .where(eq(users.id, existingByEmail[0].id))
+          .returning();
+        adminRow = updated[0];
+      } else {
+        const inserted = await tx
+          .insert(users)
+          .values({
+            uid: `workshop:${randomUUID()}`,
+            email: cleanEmail,
+            name: cleanName,
+            role: 'Admin',
+            passwordHash,
+            isActive: true,
+          })
+          .returning();
+        adminRow = inserted[0];
+      }
+
+      const rawToken = generateWorkshopSessionToken();
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+      await tx.insert(userSessions).values({
+        userId: adminRow.id,
+        tokenHash: hashWorkshopSessionToken(rawToken),
+        expiresAt,
+      });
+
+      return { locked: false as const, token: rawToken, user: adminRow };
+    });
+
+    if (result.locked) {
+      res.status(403).json({
+        error: 'Aktivasi Admin awal sudah diklaim. Silakan masuk menggunakan Email dan Password.',
+      });
+      return;
+    }
+
+    res.status(201).json({
+      token: result.token,
+      user: {
+        id: result.user.id,
+        uid: result.user.uid,
+        email: result.user.email,
+        name: result.user.name,
+        role: result.user.role,
+        phone: result.user.phone,
+        isActive: result.user.isActive,
+      },
+    });
+  } catch (error) {
+    console.error('Claim initial admin failed:', error);
+    res.status(500).json({ error: 'Gagal mengaktifkan akun Admin awal.' });
+  }
+});
+
+publicAuthRouter.post('/login', async (req, res) => {
+  try {
+    const { email, password } = req.body as {
+      email?: string;
+      password?: string;
+    };
+
+    const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    const rawPassword = typeof password === 'string' ? password : '';
+
+    if (!cleanEmail || !rawPassword) {
+      res.status(400).json({ error: 'Email dan password wajib diisi.' });
+      return;
+    }
+
+    const existingRows = await db
+      .select()
+      .from(users)
+      .where(sql`lower(${users.email}) = lower(${cleanEmail})`)
+      .limit(1);
+
+    let matchedUser = existingRows[0] ?? null;
+    const isEnvPasscodeMatch = verifyConfiguredAdminPasscode(rawPassword);
+
+    if (isEnvPasscodeMatch) {
+      if (!matchedUser) {
+        const totalAdmins = await db
+          .select({ total: count() })
+          .from(users)
+          .where(eq(users.role, 'Admin'));
+        if (Number(totalAdmins[0]?.total ?? 0) === 0 || cleanEmail === 'csjkt7fastprint@gmail.com') {
+          const inserted = await db
+            .insert(users)
+            .values({
+              uid: `workshop:${randomUUID()}`,
+              email: cleanEmail,
+              name: cleanEmail.split('@')[0] || 'Admin Workshop',
+              role: 'Admin',
+              isActive: true,
+            })
+            .returning();
+          matchedUser = inserted[0];
+        }
+      }
+
+      if (!matchedUser || matchedUser.role !== 'Admin') {
+        res.status(401).json({ error: 'Passcode Admin hanya berlaku untuk akun Admin terdaftar.' });
+        return;
+      }
+    } else {
+      if (!matchedUser || !matchedUser.passwordHash) {
+        res.status(401).json({
+          error: 'Email atau password tidak sesuai, atau akun belum memiliki password workshop.',
+        });
+        return;
+      }
+      if (!verifyWorkshopPassword(rawPassword, matchedUser.passwordHash)) {
+        res.status(401).json({ error: 'Email atau password workshop tidak sesuai.' });
+        return;
+      }
+    }
+
+    if (!matchedUser.isActive) {
+      res.status(403).json({ error: 'Akun Anda dinonaktifkan oleh Administrator.' });
+      return;
+    }
+
+    const rawToken = generateWorkshopSessionToken();
+    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    await db.insert(userSessions).values({
+      userId: matchedUser.id,
+      tokenHash: hashWorkshopSessionToken(rawToken),
+      expiresAt,
+    });
+
+    res.json({
+      token: rawToken,
+      user: {
+        id: matchedUser.id,
+        uid: matchedUser.uid,
+        email: matchedUser.email,
+        name: matchedUser.name,
+        role: matchedUser.role,
+        phone: matchedUser.phone,
+        isActive: matchedUser.isActive,
+      },
+    });
+  } catch (error) {
+    console.error('Workshop login failed:', error);
+    res.status(500).json({ error: 'Gagal memproses login workshop.' });
+  }
+});
+
+publicAuthRouter.post('/logout', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      const token = authHeader.slice('Bearer '.length).trim();
+      if (token.startsWith('ws_')) {
+        await db
+          .delete(userSessions)
+          .where(eq(userSessions.tokenHash, hashWorkshopSessionToken(token)));
+      }
+    }
+    res.json({ ok: true });
+  } catch {
+    res.json({ ok: true });
   }
 });

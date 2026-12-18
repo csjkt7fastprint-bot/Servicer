@@ -3,26 +3,15 @@ import { createServer } from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import express from 'express';
-import { apiRouter, publicFeedbackRouter } from './src/server/api.ts';
+import { createApp } from './src/server/app.ts';
 import { attachLiveTranslateWebSocket } from './src/server/live-translate.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 async function startServer() {
-  const app = express();
+  const app = createApp();
   const port = Number(process.env.PORT) || 3000;
-
-  app.set('trust proxy', 1);
-  app.use(express.json({ limit: '15mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '15mb' }));
-
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
-  });
-
-  app.use('/api/public', publicFeedbackRouter);
-  app.use('/api', apiRouter);
 
   const httpServer = createServer(app);
   attachLiveTranslateWebSocket(httpServer);

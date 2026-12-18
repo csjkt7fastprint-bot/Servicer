@@ -100,6 +100,7 @@ export interface AppUser {
   role: 'Admin' | 'Teknisi';
   phone: string | null;
   isActive: boolean;
+  hasPassword?: boolean;
   createdAt: string;
 }
 

@@ -149,3 +149,77 @@ export async function assistTechnicalDiagnosis(context: {
   }
   return JSON.parse(text) as DiagnosisAssistResult;
 }
+
+export interface HttpTranslateResult {
+  sourceTranscript: string;
+  translatedText: string;
+}
+
+export async function translateWithGeminiHttp(params: {
+  targetLanguageCode: string;
+  text?: string;
+  audioBase64?: string;
+  audioMimeType?: string;
+}): Promise<HttpTranslateResult> {
+  const languageNames: Record<string, string> = {
+    en: 'English',
+    id: 'Bahasa Indonesia',
+    'zh-CN': 'Mandarin Chinese (Simplified)',
+    ja: 'Japanese',
+    ko: 'Korean',
+    ar: 'Arabic',
+    es: 'Spanish',
+  };
+  const targetLangName = languageNames[params.targetLanguageCode] || params.targetLanguageCode;
+
+  const instruction = [
+    `Anda adalah penerjemah teknis workshop perbaikan printer dan mesin stempel flash.`,
+    params.audioBase64
+      ? `Transkripsikan ucapan dalam audio secara akurat, lalu terjemahkan ke ${targetLangName}.`
+      : `Terjemahkan teks berikut ke ${targetLangName} dengan istilah teknis yang natural.`,
+    `Jika teks/ucapan sudah dalam bahasa target, tetap rapikan transkripsi dan tampilkan hasil terjemahan yang jelas.`,
+  ].join('\n');
+
+  const inputParts: Array<
+    | { type: 'text'; text: string }
+    | { type: 'audio'; mime_type: string; data: string }
+  > = [];
+
+  if (params.audioBase64) {
+    inputParts.push({
+      type: 'audio',
+      mime_type: params.audioMimeType || 'audio/webm',
+      data: params.audioBase64,
+    });
+  }
+
+  inputParts.push({
+    type: 'text',
+    text: params.text ? `${instruction}\n\nTeks:\n${params.text}` : instruction,
+  });
+
+  const interaction = await ai.interactions.create({
+    model: 'gemini-4-hydrogen',
+    input: inputParts,
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          sourceTranscript: { type: 'string' },
+          translatedText: { type: 'string' },
+        },
+        required: ['sourceTranscript', 'translatedText'],
+      },
+    },
+  });
+
+  const output = interaction.output_text?.trim();
+  if (!output) {
+    throw new Error('Penerjemahan tidak menghasilkan respons.');
+  }
+  return JSON.parse(output) as HttpTranslateResult;
+}
+
