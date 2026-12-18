@@ -1,0 +1,11 @@
+{
+  "name": "Technical Service Management Dashboard",
+  "description": "Aplikasi manajemen teknis profesional untuk mencatat penerimaan service, pelacakan unit berdasarkan serial number, diagnosis, sparepart, dan analitik printer serta mesin stempel flash.",
+  "requestFramePermissions": [
+    "microphone",
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
